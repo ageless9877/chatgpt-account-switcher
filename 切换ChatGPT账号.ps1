@@ -54,6 +54,55 @@ function Save-AccountState {
     [System.IO.File]::WriteAllText($script:statePath, $json, [System.Text.UTF8Encoding]::new($true))
 }
 
+function Test-ProfileBrowserRunning {
+    param([Parameter(Mandatory = $true)][string]$ProfilePath)
+
+    $escapedPath = [regex]::Escape($ProfilePath.TrimEnd('\'))
+    $pattern = '(?i)--user-data-dir=("' + $escapedPath + '"|' + $escapedPath + ')(\s|$)'
+    $processes = Get-CimInstance -ClassName Win32_Process -Filter "Name='chrome.exe' OR Name='msedge.exe'" -ErrorAction SilentlyContinue
+    return [bool](@($processes | Where-Object { $_.CommandLine -and $_.CommandLine -match $pattern }).Count -gt 0)
+}
+
+function Clear-ClosedProfileCaches {
+    $cacheRelativePaths = @(
+        'Default\Cache',
+        'Default\Code Cache',
+        'Default\GPUCache',
+        'GPUPersistentCache',
+        'BrowserMetrics',
+        'component_crx_cache'
+    )
+
+    foreach ($account in $accounts) {
+        $profilePath = Join-Path $dataRoot $account.Id
+        if (-not (Test-Path -LiteralPath $profilePath -PathType Container)) { continue }
+
+        if (Test-ProfileBrowserRunning -ProfilePath $profilePath) {
+            Write-Host ('跳过仍在运行的会话缓存：' + $account.Id) -ForegroundColor Yellow
+            continue
+        }
+
+        Start-Sleep -Seconds 2
+        if (Test-ProfileBrowserRunning -ProfilePath $profilePath) {
+            Write-Host ('检测到浏览器仍在运行，跳过：' + $account.Id) -ForegroundColor Yellow
+            continue
+        }
+
+        foreach ($relativePath in $cacheRelativePaths) {
+            $cachePath = Join-Path $profilePath $relativePath
+            if (Test-Path -LiteralPath $cachePath -PathType Container) {
+                try {
+                    Get-ChildItem -LiteralPath $cachePath -Force -ErrorAction SilentlyContinue |
+                        Remove-Item -Recurse -Force -ErrorAction Stop
+                    Write-Host ('已清理缓存：' + $account.Id + '\' + $relativePath) -ForegroundColor Green
+                } catch {
+                    Write-Host ('缓存清理失败（不影响登录数据）：' + $account.Id + '\' + $relativePath) -ForegroundColor Yellow
+                }
+            }
+        }
+    }
+}
+
 while ($true) {
     $loggedInAccounts = @($accounts | Where-Object { $loggedInIds -contains $_.Id })
     $notLoggedInAccounts = @($accounts | Where-Object { $loggedInIds -notcontains $_.Id })
@@ -75,7 +124,10 @@ while ($true) {
     Write-Host '0. 退出'
     $choice = Read-Host '输入账号前的数字并按回车'
 
-    if ($choice -eq '0') { break }
+    if ($choice -eq '0') {
+        Clear-ClosedProfileCaches
+        break
+    }
     $accountIndex = 0
     if (-not [int]::TryParse($choice, [ref]$accountIndex) -or $accountIndex -lt 1 -or $accountIndex -gt $displayAccounts.Count) {
         Write-Host '输入无效，请重新选择。' -ForegroundColor Yellow
